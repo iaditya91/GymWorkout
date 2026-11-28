@@ -84,7 +84,7 @@ import com.example.gymworkout.data.ThemePreference
 import com.example.gymworkout.data.sync.SyncPreference
 import com.example.gymworkout.notification.AccountabilityCheckScheduler
 import com.example.gymworkout.notification.NotificationHelper
-import com.example.gymworkout.notification.ProgressNotificationService
+import com.example.gymworkout.notification.ProgressNotification
 import com.example.gymworkout.ui.theme.GymWorkoutTheme
 import com.example.gymworkout.viewmodel.NutritionViewModel
 import com.example.gymworkout.viewmodel.StatsViewModel
@@ -161,7 +161,7 @@ class MainActivity : ComponentActivity() {
         AccountabilityCheckPreference.init(this)
 
         if (ProgressNotificationPreference.getEnabled(this)) {
-            ProgressNotificationService.start(this)
+            ProgressNotification.start(this)
         }
         AccountabilityCheckScheduler.rescheduleAll(this)
         handleIntentExtras(intent)

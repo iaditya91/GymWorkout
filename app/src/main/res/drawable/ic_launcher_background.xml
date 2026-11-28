@@ -1,18 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive-icon background: dark premium base with warm glow -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Dark gradient background -->
-    <path
-        android:fillColor="#1A1A2E"
-        android:pathData="M0,0h108v108h-108z" />
-    <!-- Subtle radial accent -->
-    <path
-        android:fillColor="#16213E"
-        android:pathData="M54,54m-48,0a48,48 0,1 1,96 0a48,48 0,1 1,-96 0" />
-    <path
-        android:fillColor="#0F3460"
-        android:pathData="M54,54m-32,0a32,32 0,1 1,64 0a32,32 0,1 1,-64 0" />
+    <!-- Premium near-black base with a slight top-to-bottom sheen -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear"
+                android:startX="54" android:startY="0"
+                android:endX="54" android:endY="108">
+                <item android:offset="0" android:color="#FF1C1A22" />
+                <item android:offset="1" android:color="#FF0A090D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Warm ember glow behind the dumbbell -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial"
+                android:centerX="54" android:centerY="56"
+                android:gradientRadius="46">
+                <item android:offset="0" android:color="#59FF4D3D" />
+                <item android:offset="0.55" android:color="#1AFF2D87" />
+                <item android:offset="1" android:color="#00FF2D87" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

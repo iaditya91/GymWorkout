@@ -22,6 +22,14 @@
           }
         },
         {
+          "client_id": "1046187913075-6lbrc0e3sip9p6cq94esjldiacog6thq.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.gymworkout",
+            "certificate_hash": "311561ba57c01805fd3f2c48f0b0034750b01fc4"
+          }
+        },
+        {
           "client_id": "1046187913075-qolq3fnhr0r89gqjcrtmrj1pq7v61dcv.apps.googleusercontent.com",
           "client_type": 3
         }

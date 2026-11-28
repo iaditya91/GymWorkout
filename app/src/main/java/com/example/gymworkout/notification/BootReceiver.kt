@@ -48,7 +48,7 @@ class BootReceiver : BroadcastReceiver() {
 
                 // Restart persistent progress notification card
                 if (ProgressNotificationPreference.getEnabled(context)) {
-                    ProgressNotificationService.start(context)
+                    ProgressNotification.start(context)
                 }
 
                 // Reschedule accountability partner checks (one per partnership)

@@ -186,7 +186,7 @@ class TimerAlertService : Service() {
         )
 
         return NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("$label Timer Done!")
             .setContentText("Tap to stop the alert")
             .setPriority(NotificationCompat.PRIORITY_MAX)

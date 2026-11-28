@@ -199,7 +199,7 @@ object NotificationHelper {
         }
 
         val builder = NotificationCompat.Builder(context, effectiveChannelId)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
             .setAutoCancel(true)

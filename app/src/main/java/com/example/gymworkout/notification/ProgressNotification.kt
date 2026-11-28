@@ -1,9 +1,11 @@
 package com.example.gymworkout.notification
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.app.AlarmManager
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -15,10 +17,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -34,200 +34,305 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-class ProgressNotificationService : Service() {
+/**
+ * Persistent "daily progress" card, posted as a plain ongoing notification.
+ *
+ * This deliberately does NOT use a foreground service. Android 15 caps `dataSync` foreground
+ * services at ~6h per 24h and crashes the app when the cap is hit. A posted notification is owned
+ * by the system and stays visible even after our process dies, so no service is needed:
+ *  - In-process DB / daily-focus observers re-render instantly while the app is in use (the only
+ *    time the underlying data changes).
+ *  - An alarm at local midnight re-renders for the new day.
+ *  - An inexact ~15-min alarm re-posts as a safety net.
+ *  - Swipe-to-dismiss (Android 14+), boot and app updates re-post via [ProgressNotificationRestartReceiver].
+ */
+object ProgressNotification {
 
-    companion object {
-        const val CHANNEL_ID = "progress_notification"
-        const val NOTIFICATION_ID = 9903
-        const val ACTION_RESTART = "com.example.gymworkout.PROGRESS_NOTIF_RESTART"
-        private const val REFRESH_INTERVAL_MS = 5 * 60 * 1000L // 5 min
-        // Short coalesce window so multi-row DB writes (e.g. logFood inserts 4 rows) map to one re-render.
-        private const val DB_CHANGE_DEBOUNCE_MS = 250L
+    const val CHANNEL_ID = "progress_notification"
+    const val NOTIFICATION_ID = 9903
+    const val ACTION_RESTART = "com.example.gymworkout.PROGRESS_NOTIF_RESTART"
+    const val ACTION_MIDNIGHT = "com.example.gymworkout.PROGRESS_NOTIF_MIDNIGHT"
+    const val ACTION_PERIODIC = "com.example.gymworkout.PROGRESS_NOTIF_PERIODIC"
 
-        // Metric ring colors — matched to progress_*.xml drawable fills.
-        private val METRIC_COLOR_WORKOUT = Color.parseColor("#6C9FFF")  // blue
-        private val METRIC_COLOR_PROTEIN = Color.parseColor("#66DE93")  // green
-        private val METRIC_COLOR_CALORIES = Color.parseColor("#FFB74D") // amber
-        private val METRIC_COLOR_SLEEP = Color.parseColor("#AB47BC")    // purple
-        private val METRIC_COLOR_WATER = Color.parseColor("#56D6C2")    // teal
+    private const val TAG = "ProgressNotification"
+    private const val REQ_DELETE = 1
+    private const val REQ_MIDNIGHT = 2
+    private const val REQ_PERIODIC = 3
+    private const val PERIODIC_INTERVAL_MS = AlarmManager.INTERVAL_FIFTEEN_MINUTES
+    // Short coalesce window so multi-row DB writes (e.g. logFood inserts 4 rows) map to one re-render.
+    private const val DB_CHANGE_DEBOUNCE_MS = 250L
 
-        fun start(context: Context) {
-            val intent = Intent(context, ProgressNotificationService::class.java)
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
-            } catch (e: Exception) {
-                Log.w("ProgressNotifService", "Could not start service", e)
-            }
-        }
-
-        fun stop(context: Context) {
-            context.stopService(Intent(context, ProgressNotificationService::class.java))
-        }
-
-        /** Pokes the service to refresh its notification now (e.g., after a workout check-off). */
-        fun refresh(context: Context) {
-            if (!ProgressNotificationPreference.getEnabled(context)) return
-            start(context)
-        }
-
-        /**
-         * True if the app is already exempt from battery optimizations (or running on pre-M where
-         * the concept does not apply). When false, the OS may doze/throttle this foreground service
-         * and the progress notification can disappear after the device sleeps for a while.
-         */
-        fun isIgnoringBatteryOptimizations(context: Context): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
-            return pm.isIgnoringBatteryOptimizations(context.packageName)
-        }
-
-        /**
-         * Opens the system dialog to request that this app be exempted from battery optimizations.
-         * Uses the direct-prompt intent (allowed by the REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-         * permission); falls back to the general settings list if the direct prompt is unavailable.
-         */
-        @SuppressLint("BatteryLife")
-        fun requestIgnoreBatteryOptimizations(context: Context) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-            val pkg = context.packageName
-            val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$pkg")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            try {
-                context.startActivity(direct)
-            } catch (e: Exception) {
-                try {
-                    context.startActivity(
-                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                } catch (e2: Exception) {
-                    Log.w("ProgressNotifService", "Could not open battery optimization settings", e2)
-                }
-            }
-        }
-    }
+    // Metric ring colors — matched to progress_*.xml drawable fills.
+    private val METRIC_COLOR_WORKOUT = Color.parseColor("#6C9FFF")  // blue
+    private val METRIC_COLOR_PROTEIN = Color.parseColor("#66DE93")  // green
+    private val METRIC_COLOR_CALORIES = Color.parseColor("#FFB74D") // amber
+    private val METRIC_COLOR_SLEEP = Color.parseColor("#AB47BC")    // purple
+    private val METRIC_COLOR_WATER = Color.parseColor("#56D6C2")    // teal
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val handler = Handler(Looper.getMainLooper())
-    private val refreshRunnable = object : Runnable {
-        override fun run() {
-            updateNotification()
-            handler.postDelayed(this, REFRESH_INTERVAL_MS)
-        }
-    }
+    // Serializes renders so a slow, older snapshot can never overwrite a newer one.
+    private val postMutex = Mutex()
 
-    // Fires when any of the observed Room tables change; coalesced into one update per ~250ms burst.
     private var dbObserver: InvalidationTracker.Observer? = null
     private var pendingDbUpdate: Job? = null
     private var focusObserverJob: Job? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        NotificationHelper.createProgressNotificationChannel(this)
+    /** Shows the card (if enabled), wires up live observers and schedules the refresh alarms. */
+    fun start(context: Context) {
+        val app = context.applicationContext
+        if (!ProgressNotificationPreference.getEnabled(app)) return
+        registerObservers(app)
+        scheduleAlarms(app)
+        refresh(app)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Must call startForeground within 5 seconds — show placeholder immediately,
-        // then async-load real progress and re-notify.
-        startForeground(NOTIFICATION_ID, buildNotification(ProgressSnapshot()))
-        updateNotification()
-
-        handler.removeCallbacks(refreshRunnable)
-        handler.postDelayed(refreshRunnable, REFRESH_INTERVAL_MS)
-
-        registerDbObserver()
-        registerFocusObserver()
-
-        return START_STICKY
+    /** Removes the card and tears down observers and alarms. */
+    fun stop(context: Context) {
+        val app = context.applicationContext
+        unregisterObservers(app)
+        cancelAlarms(app)
+        app.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
     }
 
-    override fun onDestroy() {
-        handler.removeCallbacks(refreshRunnable)
-        dbObserver?.let {
-            WorkoutDatabase.getDatabase(applicationContext).invalidationTracker.removeObserver(it)
-        }
-        dbObserver = null
-        focusObserverJob?.cancel()
-        focusObserverJob = null
-        scope.cancel()
-        super.onDestroy()
+    /** Re-renders the card now (e.g., after a workout check-off). No-op when the feature is off. */
+    fun refresh(context: Context): Job? {
+        val app = context.applicationContext
+        if (!ProgressNotificationPreference.getEnabled(app)) return null
+        return scope.launch { post(app) }
     }
 
     /**
-     * Android 14+ lets users dismiss foreground-service notifications by swiping.
-     * The user enabled this as a persistent card, so when the system dismisses it we
-     * re-post immediately via a tiny broadcast that restarts this service.
+     * Entry point for [ProgressNotificationRestartReceiver]: re-arms observers/alarms and re-posts.
+     * Suspends until the notification has been posted so the receiver can finish its goAsync().
      */
-    private fun buildRestartDeleteIntent(): PendingIntent {
-        val intent = Intent(this, ProgressNotificationRestartReceiver::class.java).apply {
-            action = ACTION_RESTART
-            setPackage(packageName)
+    internal suspend fun handleBroadcast(context: Context, action: String?) {
+        val app = context.applicationContext
+        if (!ProgressNotificationPreference.getEnabled(app)) {
+            cancelAlarms(app)
+            return
+        }
+        registerObservers(app)
+        if (action == ACTION_MIDNIGHT) scheduleMidnightAlarm(app) else scheduleAlarms(app)
+        post(app)
+    }
+
+    private suspend fun post(context: Context) {
+        postMutex.withLock {
+            // The user may have turned the feature off while this render was queued.
+            if (!ProgressNotificationPreference.getEnabled(context)) return
+            try {
+                NotificationHelper.createProgressNotificationChannel(context)
+                val notification = buildNotification(context, loadTodaySnapshot(context))
+                context.getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIFICATION_ID, notification)
+            } catch (e: Exception) {
+                // Never crash the app over the status card (e.g., notification permission revoked).
+                Log.w(TAG, "Could not post progress notification", e)
+            }
+        }
+    }
+
+    // ---- Observers -----------------------------------------------------------------------------
+
+    @Synchronized
+    private fun registerObservers(context: Context) {
+        if (dbObserver == null) {
+            val observer = object : InvalidationTracker.Observer(
+                arrayOf("exercises", "nutrition_entries", "nutrition_targets", "food_log")
+            ) {
+                override fun onInvalidated(tables: Set<String>) {
+                    pendingDbUpdate?.cancel()
+                    pendingDbUpdate = scope.launch {
+                        delay(DB_CHANGE_DEBOUNCE_MS)
+                        post(context)
+                    }
+                }
+            }
+            WorkoutDatabase.getDatabase(context).invalidationTracker.addObserver(observer)
+            dbObserver = observer
+        }
+        if (focusObserverJob == null) {
+            focusObserverJob = scope.launch {
+                // StateFlow emits current value on subscribe — skip it; start() already renders.
+                var first = true
+                DailyFocusPreference.focus.collect {
+                    if (first) { first = false; return@collect }
+                    post(context)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun unregisterObservers(context: Context) {
+        dbObserver?.let {
+            WorkoutDatabase.getDatabase(context).invalidationTracker.removeObserver(it)
+        }
+        dbObserver = null
+        pendingDbUpdate?.cancel()
+        pendingDbUpdate = null
+        focusObserverJob?.cancel()
+        focusObserverJob = null
+    }
+
+    // ---- Alarms --------------------------------------------------------------------------------
+
+    private fun broadcastIntent(context: Context, action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(context, ProgressNotificationRestartReceiver::class.java).apply {
+            this.action = action
+            setPackage(context.packageName)
         }
         return PendingIntent.getBroadcast(
-            this,
-            1,
+            context,
+            requestCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
-    private fun registerDbObserver() {
-        if (dbObserver != null) return
-        val db = WorkoutDatabase.getDatabase(applicationContext)
-        val observer = object : InvalidationTracker.Observer(
-            arrayOf("exercises", "nutrition_entries", "nutrition_targets", "food_log")
-        ) {
-            override fun onInvalidated(tables: Set<String>) {
-                pendingDbUpdate?.cancel()
-                pendingDbUpdate = scope.launch {
-                    delay(DB_CHANGE_DEBOUNCE_MS)
-                    updateNotification()
-                }
+    private fun scheduleAlarms(context: Context) {
+        scheduleMidnightAlarm(context)
+        schedulePeriodicAlarm(context)
+    }
+
+    private fun scheduleMidnightAlarm(context: Context) {
+        val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
+        val zone = ZoneId.systemDefault()
+        // A few seconds past midnight so LocalDate.now() is definitely the new day.
+        val triggerAt = LocalDate.now(zone).plusDays(1).atStartOfDay(zone)
+            .toInstant().toEpochMilli() + 5_000L
+        val pi = broadcastIntent(context, ACTION_MIDNIGHT, REQ_MIDNIGHT)
+        try {
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                    alarmManager.canScheduleExactAlarms()
+            when {
+                canExact && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ->
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ->
+                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                else -> alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Exact alarm not permitted; falling back to inexact", e)
+            alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+        }
+    }
+
+    private fun schedulePeriodicAlarm(context: Context) {
+        val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
+        // Non-wakeup: only fires while the device is awake, so it costs essentially no battery.
+        alarmManager.setInexactRepeating(
+            AlarmManager.ELAPSED_REALTIME,
+            SystemClock.elapsedRealtime() + PERIODIC_INTERVAL_MS,
+            PERIODIC_INTERVAL_MS,
+            broadcastIntent(context, ACTION_PERIODIC, REQ_PERIODIC)
+        )
+    }
+
+    private fun cancelAlarms(context: Context) {
+        val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
+        alarmManager.cancel(broadcastIntent(context, ACTION_MIDNIGHT, REQ_MIDNIGHT))
+        alarmManager.cancel(broadcastIntent(context, ACTION_PERIODIC, REQ_PERIODIC))
+    }
+
+    // ---- Battery optimization ------------------------------------------------------------------
+
+    /** How freely the OS lets this app run in the background (drives the settings prompt). */
+    enum class BackgroundStatus {
+        /** Unrestricted: alarms fire on time. */
+        OK,
+        /** "Optimized" (default): alarms may be deferred while idle. Fixable via the direct prompt. */
+        OPTIMIZED,
+        /**
+         * "Allow background usage" is OFF (Restricted). Alarms are largely blocked, so the card stops
+         * refreshing. The whitelist prompt cannot undo this — only the app's settings page can.
+         */
+        RESTRICTED
+    }
+
+    fun backgroundStatus(context: Context): BackgroundStatus {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val am = context.getSystemService(ActivityManager::class.java)
+            if (am?.isBackgroundRestricted == true) return BackgroundStatus.RESTRICTED
+        }
+        return if (isIgnoringBatteryOptimizations(context)) BackgroundStatus.OK
+        else BackgroundStatus.OPTIMIZED
+    }
+
+    /** Takes the user to the screen that fixes [status]. */
+    fun openBackgroundSettings(context: Context, status: BackgroundStatus) {
+        when (status) {
+            BackgroundStatus.OK -> Unit
+            BackgroundStatus.OPTIMIZED -> requestIgnoreBatteryOptimizations(context)
+            BackgroundStatus.RESTRICTED -> openAppDetailsSettings(context)
+        }
+    }
+
+    /** App info screen → "App battery usage" → "Allow background usage" / "Unrestricted". */
+    private fun openAppDetailsSettings(context: Context) {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not open app details settings", e)
+        }
+    }
+
+    /**
+     * True if the app is already exempt from battery optimizations (or running on pre-M where
+     * the concept does not apply). When false, some OEMs delay our alarms, so the midnight
+     * rollover of the card may happen late.
+     */
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    /**
+     * Opens the system dialog to request that this app be exempted from battery optimizations.
+     * Uses the direct-prompt intent (allowed by the REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+     * permission); falls back to the general settings list if the direct prompt is unavailable.
+     */
+    @SuppressLint("BatteryLife")
+    fun requestIgnoreBatteryOptimizations(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val pkg = context.packageName
+        val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:$pkg")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(direct)
+        } catch (e: Exception) {
+            try {
+                context.startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (e2: Exception) {
+                Log.w(TAG, "Could not open battery optimization settings", e2)
             }
         }
-        db.invalidationTracker.addObserver(observer)
-        dbObserver = observer
     }
 
-    private fun registerFocusObserver() {
-        focusObserverJob?.cancel()
-        focusObserverJob = scope.launch {
-            // StateFlow emits current value on subscribe — skip the initial tick; onStartCommand already rendered.
-            var first = true
-            DailyFocusPreference.focus.collect {
-                if (first) { first = false; return@collect }
-                updateNotification()
-            }
-        }
-    }
+    // ---- Data ----------------------------------------------------------------------------------
 
-    private fun updateNotification() {
-        scope.launch {
-            val snapshot = loadTodaySnapshot()
-            val notification = buildNotification(snapshot)
-            val manager = getSystemService(android.app.NotificationManager::class.java)
-            manager.notify(NOTIFICATION_ID, notification)
-        }
-    }
-
-    private suspend fun loadTodaySnapshot(): ProgressSnapshot {
-        val db = WorkoutDatabase.getDatabase(applicationContext)
+    private suspend fun loadTodaySnapshot(context: Context): ProgressSnapshot {
+        val db = WorkoutDatabase.getDatabase(context)
         val exerciseDao = db.exerciseDao()
         val nutritionDao = db.nutritionDao()
 
@@ -249,7 +354,7 @@ class ProgressNotificationService : Service() {
         val sleepTarget = nutritionDao.getTargetSync("SLEEP")?.targetValue ?: 0f
         val waterTarget = nutritionDao.getTargetSync("WATER")?.targetValue ?: 0f
 
-        val focus = DailyFocusPreference.get(applicationContext)
+        val focus = DailyFocusPreference.get(context)
         val (focusLabel, focusText) = when (focus.mode) {
             DailyFocusPreference.MODE_GOAL -> {
                 val text = focus.goalText.trim()
@@ -296,10 +401,13 @@ class ProgressNotificationService : Service() {
         )
     }
 
-    private fun buildNotification(s: ProgressSnapshot): Notification {
+    // ---- Rendering -----------------------------------------------------------------------------
+
+    private fun buildNotification(context: Context, s: ProgressSnapshot): Notification {
+        val packageName = context.packageName
         val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).apply {
+            context, 0,
+            Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -312,7 +420,7 @@ class ProgressNotificationService : Service() {
         val headline = motivationalHeadline(overallPct)
         val accentColor = accentForProgress(overallPct)
 
-        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                 Configuration.UI_MODE_NIGHT_YES
         val primaryTextColor = if (isDark) 0xFFECECEC.toInt() else 0xFF1C1B1F.toInt()
         val secondaryTextColor = if (isDark) 0xFFB0B0B0.toInt() else 0xFF5A5A5A.toInt()
@@ -342,23 +450,23 @@ class ProgressNotificationService : Service() {
 
             setImageViewBitmap(
                 R.id.notif_ring_workout,
-                renderMetricRing("G", workoutPct, METRIC_COLOR_WORKOUT, isDark, primaryTextColor)
+                renderMetricRing(context, "G", workoutPct, METRIC_COLOR_WORKOUT, isDark, primaryTextColor)
             )
             setImageViewBitmap(
                 R.id.notif_ring_protein,
-                renderMetricRing("P", proteinPct, METRIC_COLOR_PROTEIN, isDark, primaryTextColor)
+                renderMetricRing(context, "P", proteinPct, METRIC_COLOR_PROTEIN, isDark, primaryTextColor)
             )
             setImageViewBitmap(
                 R.id.notif_ring_calories,
-                renderMetricRing("C", caloriesPct, METRIC_COLOR_CALORIES, isDark, primaryTextColor)
+                renderMetricRing(context, "C", caloriesPct, METRIC_COLOR_CALORIES, isDark, primaryTextColor)
             )
             setImageViewBitmap(
                 R.id.notif_ring_sleep,
-                renderMetricRing("S", sleepPct, METRIC_COLOR_SLEEP, isDark, primaryTextColor)
+                renderMetricRing(context, "S", sleepPct, METRIC_COLOR_SLEEP, isDark, primaryTextColor)
             )
             setImageViewBitmap(
                 R.id.notif_ring_water,
-                renderMetricRing("W", waterPct, METRIC_COLOR_WATER, isDark, primaryTextColor)
+                renderMetricRing(context, "W", waterPct, METRIC_COLOR_WATER, isDark, primaryTextColor)
             )
         }
 
@@ -418,8 +526,8 @@ class ProgressNotificationService : Service() {
             setTextColor(R.id.notif_val_water, secondaryTextColor)
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        return NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("$headline — $overallPct%")
             .setContentText(summary)
             .setCustomContentView(collapsed)
@@ -429,7 +537,8 @@ class ProgressNotificationService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(openIntent)
-            .setDeleteIntent(buildRestartDeleteIntent())
+            // Android 14+ lets users swipe away ongoing notifications; re-post when that happens.
+            .setDeleteIntent(broadcastIntent(context, ACTION_RESTART, REQ_DELETE))
             .setOngoing(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
@@ -476,13 +585,14 @@ class ProgressNotificationService : Service() {
     }
 
     private fun renderMetricRing(
+        context: Context,
         letter: String,
         pct: Int,
         accentColor: Int,
         isDark: Boolean,
         letterColor: Int
     ): Bitmap {
-        val density = resources.displayMetrics.density
+        val density = context.resources.displayMetrics.density
         val size = (44 * density).toInt().coerceAtLeast(44)
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -527,12 +637,6 @@ class ProgressNotificationService : Service() {
         pct >= 50 -> Color.parseColor("#56D6C2") // teal — on-track
         pct >= 20 -> Color.parseColor("#FFB74D") // amber — momentum
         else -> Color.parseColor("#FF8A80")      // soft red — nudge, not alarm
-    }
-
-    private fun formatLine(label: String, actual: Float, target: Float, unit: String): String {
-        if (target <= 0f) return "$label: ${formatNum(actual)}$unit"
-        val pct = min((actual / target) * 100f, 100f).roundToInt()
-        return "$label: ${formatNum(actual)}/${formatNum(target)}$unit ($pct%)"
     }
 
     private fun formatNum(value: Float): String {

@@ -75,7 +75,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -111,7 +116,7 @@ import com.example.gymworkout.data.NutritionCategory
 import com.example.gymworkout.data.NutritionTarget
 import com.example.gymworkout.data.ProgressNotificationPreference
 import com.example.gymworkout.notification.AiPlannerNotificationScheduler
-import com.example.gymworkout.notification.ProgressNotificationService
+import com.example.gymworkout.notification.ProgressNotification
 import android.media.RingtoneManager
 import androidx.compose.material.icons.filled.MusicNote
 import com.example.gymworkout.data.TimerSoundPreference
@@ -179,6 +184,21 @@ fun UserScreen(
     // Progress notification card state
     val progressNotifEnabled by ProgressNotificationPreference.enabled.collectAsState()
     var showBatteryOptDialog by remember { mutableStateOf(false) }
+    // Re-read every time the screen resumes (e.g., coming back from system settings), because the
+    // user can flip "Allow background usage" at any time, not just when enabling the card.
+    var backgroundStatus by remember {
+        mutableStateOf(ProgressNotification.backgroundStatus(context))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                backgroundStatus = ProgressNotification.backgroundStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Daily focus (goal/habit shown on the progress notification)
     val dailyFocus by DailyFocusPreference.focus.collectAsState()
@@ -365,33 +385,49 @@ fun UserScreen(
             item {
                 ProgressNotificationCard(
                     enabled = progressNotifEnabled,
+                    backgroundStatus = backgroundStatus,
                     onToggle = { enabled ->
                         ProgressNotificationPreference.setEnabled(context, enabled)
                         if (enabled) {
-                            ProgressNotificationService.start(context)
-                            if (!ProgressNotificationService.isIgnoringBatteryOptimizations(context)) {
+                            ProgressNotification.start(context)
+                            backgroundStatus = ProgressNotification.backgroundStatus(context)
+                            if (backgroundStatus != ProgressNotification.BackgroundStatus.OK) {
                                 showBatteryOptDialog = true
                             }
                         } else {
-                            ProgressNotificationService.stop(context)
+                            ProgressNotification.stop(context)
                         }
-                    }
+                    },
+                    onFixBackground = { showBatteryOptDialog = true }
                 )
                 if (showBatteryOptDialog) {
                     AlertDialog(
                         onDismissRequest = { showBatteryOptDialog = false },
-                        title = { Text("Keep progress notification alive?") },
+                        title = {
+                            Text(
+                                if (backgroundStatus == ProgressNotification.BackgroundStatus.RESTRICTED)
+                                    "Background usage is off"
+                                else "Allow background usage?"
+                            )
+                        },
                         text = {
                             Text(
-                                "To keep your progress card visible and updating throughout the day, " +
-                                        "allow this app to run in the background.\n\n" +
-                                        "On the next screen, choose \"Allow\" or select \"Don't optimize\"."
+                                if (backgroundStatus == ProgressNotification.BackgroundStatus.RESTRICTED)
+                                    "\"Allow background usage\" is turned off for this app, so your " +
+                                            "progress card can't refresh or reset at midnight.\n\n" +
+                                            "On the next screen, tap \"App battery usage\" and turn on " +
+                                            "\"Allow background usage\" (choose \"Unrestricted\")."
+                                else
+                                    "To keep your progress card up to date and reset on time at " +
+                                            "midnight, allow this app to run in the background without " +
+                                            "battery restrictions.\n\n" +
+                                            "On the next screen, choose \"Allow\"."
                             )
                         },
                         confirmButton = {
                             TextButton(onClick = {
                                 showBatteryOptDialog = false
-                                ProgressNotificationService.requestIgnoreBatteryOptimizations(context)
+                                ProgressNotification.openBackgroundSettings(context, backgroundStatus)
                             }) { Text("Open settings") }
                         },
                         dismissButton = {
@@ -426,17 +462,17 @@ fun UserScreen(
                         onDismiss = { showDailyFocusDialog = false },
                         onSaveGoal = { text ->
                             DailyFocusPreference.setGoal(context, text)
-                            ProgressNotificationService.refresh(context)
+                            ProgressNotification.refresh(context)
                             showDailyFocusDialog = false
                         },
                         onSaveHabit = { category ->
                             DailyFocusPreference.setHabit(context, category)
-                            ProgressNotificationService.refresh(context)
+                            ProgressNotification.refresh(context)
                             showDailyFocusDialog = false
                         },
                         onClear = {
                             DailyFocusPreference.clear(context)
-                            ProgressNotificationService.refresh(context)
+                            ProgressNotification.refresh(context)
                             showDailyFocusDialog = false
                         }
                     )
@@ -2041,59 +2077,95 @@ fun AiPlannerCard(
 @Composable
 fun ProgressNotificationCard(
     enabled: Boolean,
-    onToggle: (Boolean) -> Unit
+    backgroundStatus: ProgressNotification.BackgroundStatus,
+    onToggle: (Boolean) -> Unit,
+    onFixBackground: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(16.dp),
         elevation = CardDefaults.cardElevation(1.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
+        Column {
+            Row(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-                        else MaterialTheme.colorScheme.surfaceVariant
-                    ),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    Icons.Default.Insights,
-                    contentDescription = null,
-                    tint = if (enabled) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(24.dp)
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.Insights,
+                        contentDescription = null,
+                        tint = if (enabled) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Progress Notification Card",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        if (enabled) "Showing today's progress on your notification bar"
+                        else "Show today's workout, nutrition, sleep and hydration in a persistent notification",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                        checkedTrackColor = MaterialTheme.colorScheme.primary
+                    )
                 )
             }
-            Spacer(modifier = Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    "Progress Notification Card",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    if (enabled) "Showing today's progress on your notification bar"
-                    else "Show today's workout, nutrition, sleep and hydration in a persistent notification",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            if (enabled && backgroundStatus != ProgressNotification.BackgroundStatus.OK) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onFixBackground)
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        if (backgroundStatus == ProgressNotification.BackgroundStatus.RESTRICTED)
+                            "Background usage is off — card won't update"
+                        else "Battery optimized — card may update late",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "Fix",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
             }
-            Switch(
-                checked = enabled,
-                onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                    checkedTrackColor = MaterialTheme.colorScheme.primary
-                )
-            )
         }
     }
 }
