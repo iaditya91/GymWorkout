@@ -479,47 +479,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun logFood(date: String, food: FoodItem, quantity: Float) {
         viewModelScope.launch {
-            val m = quantity / food.baseAmount
-
-            dao.insertFoodLog(
-                FoodLogEntry(
-                    date = date,
-                    foodName = food.name,
-                    quantity = quantity,
-                    unit = food.servingUnit.label,
-                    calories = food.caloriesPerBase * m,
-                    protein = food.proteinPerBase * m,
-                    carbs = food.carbsPerBase * m,
-                    fat = food.fatPerBase * m,
-                    fiber = food.fiberPerBase * m,
-                    vitaminA = food.vitAPerBase * m,
-                    vitaminB1 = food.vitB1PerBase * m,
-                    vitaminB2 = food.vitB2PerBase * m,
-                    vitaminB3 = food.vitB3PerBase * m,
-                    vitaminB6 = food.vitB6PerBase * m,
-                    vitaminB12 = food.vitB12PerBase * m,
-                    vitaminC = food.vitCPerBase * m,
-                    vitaminD = food.vitDPerBase * m,
-                    vitaminE = food.vitEPerBase * m,
-                    vitaminK = food.vitKPerBase * m,
-                    folate = food.folatePerBase * m,
-                    iron = food.ironPerBase * m,
-                    calcium = food.calciumPerBase * m,
-                    magnesium = food.magnesiumPerBase * m,
-                    potassium = food.potassiumPerBase * m,
-                    zinc = food.zincPerBase * m,
-                    copper = food.copperPerBase * m,
-                    selenium = food.seleniumPerBase * m
-                )
-            )
-
-            // Auto-add to nutrition categories
-            val calories = food.caloriesPerBase * m
-            val protein = food.proteinPerBase * m
-            val carbs = food.carbsPerBase * m
-            dao.insertEntry(NutritionEntry(date = date, category = NutritionCategory.CALORIES.name, value = calories))
-            dao.insertEntry(NutritionEntry(date = date, category = NutritionCategory.PROTEIN.name, value = protein))
-            dao.insertEntry(NutritionEntry(date = date, category = NutritionCategory.CARBS.name, value = carbs))
+            com.example.gymworkout.data.FoodLogger.log(dao, date, food, quantity)
         }
     }
 

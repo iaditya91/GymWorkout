@@ -2,7 +2,10 @@ package com.example.gymworkout.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +30,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -58,10 +70,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.gymworkout.ai.AiChatEngine
+import com.example.gymworkout.ai.AiChatEngine.ActionStatus
 import com.example.gymworkout.viewmodel.AiChatViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -92,7 +106,7 @@ fun AiChatScreen(
                             fontSize = 18.sp
                         )
                         Text(
-                            if (uiState.isModelAvailable == true) "Gemini Nano - On Device"
+                            if (uiState.isModelAvailable == true) "Gemini Nano · sees your plan & logs"
                             else if (uiState.isModelAvailable == false) "Model unavailable"
                             else "Checking...",
                             fontSize = 12.sp,
@@ -150,7 +164,7 @@ fun AiChatScreen(
                     UnavailableMessage()
                 }
                 uiState.messages.isEmpty() -> {
-                    EmptyChat()
+                    EmptyChat(onSuggestion = { viewModel.sendMessage(it) })
                 }
                 else -> {
                     LazyColumn(
@@ -159,8 +173,18 @@ fun AiChatScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(uiState.messages) { message ->
-                            ChatBubble(message)
+                        items(uiState.messages, key = { it.id }) { message ->
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ChatBubble(message)
+                                if (message.actions.isNotEmpty()) {
+                                    ActionCards(
+                                        actions = message.actions,
+                                        onConfirm = { viewModel.confirmAction(message.id, it) },
+                                        onCancel = { viewModel.cancelAction(message.id, it) },
+                                        onConfirmAll = { viewModel.confirmAll(message.id) }
+                                    )
+                                }
+                            }
                         }
                         if (uiState.isLoading) {
                             item {
@@ -337,15 +361,24 @@ private fun TypingIndicator() {
     }
 }
 
+private val SUGGESTIONS = listOf(
+    "What's my workout today?",
+    "How much protein do I still need today?",
+    "Replace my first exercise today with an alternative",
+    "I drank 500ml of water",
+    "Log 2 eggs and a banana for breakfast"
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EmptyChat() {
+private fun EmptyChat(onSuggestion: (String) -> Unit) {
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(32.dp)
+            modifier = Modifier.padding(24.dp)
         ) {
             Text(
                 text = "AI",
@@ -355,18 +388,113 @@ private fun EmptyChat() {
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "Chat with Gemini Nano",
+                text = "Your on-device coach",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Running fully on-device. Ask anything!",
+                text = "I can see your workout plan, lifts, food log and habits, and I can update them after you confirm.",
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                lineHeight = 20.sp
             )
+            Spacer(modifier = Modifier.height(20.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SUGGESTIONS.forEach { s ->
+                    SuggestionChip(onClick = { onSuggestion(s) }, label = { Text(s, fontSize = 13.sp) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionCards(
+    actions: List<AiChatEngine.ActionItem>,
+    onConfirm: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onConfirmAll: () -> Unit
+) {
+    val pendingCount = actions.count { it.status == ActionStatus.PENDING }
+    Column(
+        modifier = Modifier.fillMaxWidth(0.85f),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        actions.forEach { item -> ActionCard(item, onConfirm, onCancel) }
+        if (pendingCount > 1) {
+            FilledTonalButton(onClick = onConfirmAll, modifier = Modifier.fillMaxWidth()) {
+                Text("Confirm all ($pendingCount)")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionCard(
+    item: AiChatEngine.ActionItem,
+    onConfirm: (String) -> Unit,
+    onCancel: (String) -> Unit
+) {
+    val a = item.action
+    val colors = MaterialTheme.colorScheme
+    val (icon, tint) = when (item.status) {
+        ActionStatus.PENDING -> Icons.Default.Bolt to colors.primary
+        ActionStatus.APPLIED -> Icons.Default.CheckCircle to colors.primary
+        ActionStatus.CANCELLED -> Icons.Default.Close to colors.onSurfaceVariant
+        ActionStatus.FAILED, ActionStatus.INVALID -> Icons.Default.ErrorOutline to colors.error
+    }
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            1.dp,
+            if (item.status == ActionStatus.PENDING) colors.primary.copy(alpha = 0.5f) else colors.outlineVariant
+        )
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    a.title,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = if (item.status == ActionStatus.CANCELLED) colors.onSurfaceVariant else colors.onSurface,
+                    textDecoration = if (item.status == ActionStatus.CANCELLED) TextDecoration.LineThrough else null
+                )
+            }
+            val sub = when (item.status) {
+                ActionStatus.INVALID -> a.error
+                ActionStatus.FAILED -> "Failed: ${item.result}"
+                ActionStatus.APPLIED -> item.result ?: "Applying…"
+                ActionStatus.CANCELLED -> "Cancelled"
+                ActionStatus.PENDING -> a.detail
+            }
+            if (!sub.isNullOrBlank()) {
+                Text(
+                    sub,
+                    fontSize = 13.sp,
+                    color = if (item.status == ActionStatus.INVALID || item.status == ActionStatus.FAILED) colors.error
+                    else colors.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 26.dp, top = 2.dp)
+                )
+            }
+            if (item.status == ActionStatus.PENDING) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = { onCancel(a.id) }) { Text("Cancel") }
+                    Spacer(Modifier.width(4.dp))
+                    Button(onClick = { onConfirm(a.id) }) { Text("Confirm") }
+                }
+            }
         }
     }
 }
